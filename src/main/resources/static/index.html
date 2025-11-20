@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Vehicle Tracking - Polling + Smooth Multi Marker</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+  <style>
+    body{ margin:0; font-family: Arial, sans-serif; }
+    #header { padding:8px; background:#f5f5f5; display:flex; gap:10px; align-items:center; }
+    #map { height: calc(100vh - 48px); }
+    input[type=number]{ width:120px; padding:6px; }
+    button{ padding:6px 8px;}
+  </style>
+</head>
+<body>
+
+<div id="header">
+  Vehicle ID: <input id="vehicleId" type="number" value="1" />
+  Lat: <input id="lat" type="number" step="0.0001" placeholder="latitude"/>
+  Lon: <input id="lon" type="number" step="0.0001" placeholder="longitude"/>
+  <button id="btnUpdate">Update Location</button>
+  <label id="status">Polling...</label>
+</div>
+
+<div id="map"></div>
+
+<script>
+(function(){
+  const API_BASE = "http://localhost:8080";   // change if backend elsewhere
+  const POLL_MS = 1000;                      // poll every second
+  const ANIMATION_MS = 800;                  // how long to animate between updates
+
+  // initialize map
+  const map = L.map('map').setView([17.3850, 78.4867], 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+  // containers
+  const markers = new Map();       // id -> { marker, animating (bool) }
+  const animators = new Map();    // id -> cancel function (if we want to cancel running animation)
+  const statusLabel = document.getElementById('status');
+
+  // helper: create marker with small label
+  function createMarker(vehicle) {
+    const icon = L.divIcon({
+      html: `<div style="background:#1978c8;color:#fff;padding:4px 6px;border-radius:4px;font-size:12px;">${vehicle.id}</div>`,
+      className: '',
+      iconSize: [30, 18],
+      iconAnchor: [15, 9],
+    });
+    const marker = L.marker([vehicle.latitude, vehicle.longitude], { icon }).addTo(map);
+    marker.bindPopup(`Vehicle ${vehicle.id}`);
+    return marker;
+  }
+
+  // smooth animation helper per vehicle
+  // returns a cancel function if caller wants to interrupt next animation
+  function animateMarkerTo(marker, toLatLng, duration = ANIMATION_MS) {
+    // if an animation for this marker is running, cancel it by flag
+    let cancelled = false;
+    const start = marker.getLatLng();
+    const startTime = performance.now();
+
+    function step(now) {
+      if (cancelled) return;
+      const t = Math.min(1, (now - startTime) / duration);
+      // ease in-out
+      const ease = t < 0.5 ? 2*t*t : -1 + (4 - 2*t)*t;
+      const curLat = start.lat + (toLatLng.lat - start.lat) * ease;
+      const curLng = start.lng + (toLatLng.lng - start.lng) * ease;
+      marker.setLatLng([curLat, curLng]);
+      // optionally pan a little to keep marker visible
+      // map.panTo([curLat, curLng], { animate: false });
+      if (t < 1) requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+
+    return () => { cancelled = true; };
+  }
+
+  // poll backend for vehicles
+  async function pollOnce() {
+    try {
+      const res = await fetch(`${API_BASE}/api/vehicles`);
+      if (!res.ok) throw new Error('Status ' + res.status);
+      const vehicles = await res.json();
+
+      // for each vehicle, ensure marker exists and animate to new location
+      vehicles.forEach(v => {
+        const id = String(v.id);
+        const target = { lat: Number(v.latitude), lng: Number(v.longitude) };
+
+        if (!markers.has(id)) {
+          // create marker and store
+          const marker = createMarker(v);
+          markers.set(id, { marker });
+        } else {
+          // get existing marker
+          const entry = markers.get(id);
+          const marker = entry.marker;
+
+          // cancel previous animation if running
+          if (animators.has(id)) {
+            const cancel = animators.get(id);
+            cancel(); // stop previous
+            animators.delete(id);
+          }
+
+          // animate current marker to new location
+          const cancelFn = animateMarkerTo(marker, target, ANIMATION_MS);
+          animators.set(id, cancelFn);
+
+          // update popup content if needed
+          marker.getPopup() && marker.setPopupContent(`Vehicle ${v.id}`);
+        }
+      });
+
+      // optionally remove markers for vehicles that disappeared
+      const existingIds = new Set(vehicles.map(v => String(v.id)));
+      Array.from(markers.keys()).forEach(id => {
+        if (!existingIds.has(id)) {
+          const { marker } = markers.get(id);
+          map.removeLayer(marker);
+          markers.delete(id);
+          if (animators.has(id)) { animators.get(id)(); animators.delete(id); }
+        }
+      });
+
+      statusLabel.textContent = `Last update: ${new Date().toLocaleTimeString()}  (${vehicles.length} vehicles)`;
+    } catch (err) {
+      console.error("Poll error:", err);
+      statusLabel.textContent = "Poll error: " + err.message;
+    }
+  }
+
+  // start polling loop
+  pollOnce();
+  setInterval(pollOnce, POLL_MS);
+
+  // UI: update one vehicle via PUT
+  document.getElementById('btnUpdate').addEventListener('click', async () => {
+    const id = document.getElementById('vehicleId').value || "1";
+    const lat = Number(document.getElementById('lat').value);
+    const lon = Number(document.getElementById('lon').value);
+    if (isNaN(lat) || isNaN(lon)) { alert("Enter valid lat/lon"); return; }
+
+    try {
+      const url = `${API_BASE}/api/vehicles/${encodeURIComponent(id)}/location?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`;
+      const resp = await fetch(url, { method: 'PUT' });
+      if (!resp.ok) throw new Error('server ' + resp.status);
+      // server updates its store; polling will pick it up within 1s
+    } catch (e) {
+      console.error("Update failed", e);
+      alert("Update failed: " + e.message);
+    }
+  });
+
+})();
+</script>
+
+</body>
+</html>
